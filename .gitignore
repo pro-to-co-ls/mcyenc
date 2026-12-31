@@ -1,0 +1,19 @@
+.DS_Store
+/.idea/
+/.env
+/.playwright-mcp/
+
+# Claude Code: instructions, settings, plans and working notes
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+/.mcp.json
+/.superpowers/
+/docs/superpowers/
+
+# Build output
+/target/
+
+# Test output
+/coverage.json
+/lcov.info

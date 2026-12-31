@@ -1,0 +1,87 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the GitHub release and upload assets
+
+jobs:
+  release:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 24.04 for both, not ubuntu-latest: a binary needs the C
+          # library it was built against or a newer one, and 24.04's is
+          # older than Debian 13's.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # What `mcyenc --version` prints: the tag, with no file changed for it.
+      MCYENC_VERSION: ${{ github.ref_name }}
+      # aws-lc's assembly for x86-64 Windows, where NASM is not installed.
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      # The version and its components are in rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install && rustup target add ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # The Intel Mac binary is built on an Apple Silicon runner, which does
+      # not run it.
+      - name: Check the version
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          got="$(target/${{ matrix.target }}/release/mcyenc --version)"
+          if [ "$got" != "mcyenc ${GITHUB_REF_NAME}" ]; then
+            echo "--version printed '$got', not 'mcyenc ${GITHUB_REF_NAME}'"
+            exit 1
+          fi
+
+      - name: Package
+        if: runner.os != 'Windows'
+        run: |
+          name="mcyenc-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          tar -C "target/${{ matrix.target }}/release" -czf "$name.tar.gz" mcyenc
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "mcyenc-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/mcyenc.exe" -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
+
+      # The action creates the release for the tag if there is none, then
+      # uploads: each job adds its own files to the same release.
+      - name: Publish to the GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            mcyenc-*.tar.gz
+            mcyenc-*.tar.gz.sha256
+            mcyenc-*.zip
+            mcyenc-*.zip.sha256

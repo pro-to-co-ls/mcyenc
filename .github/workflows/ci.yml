@@ -1,0 +1,149 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: fmt and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # The version and its components are in rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: make fmt
+
+      - name: Clippy
+        run: make lint
+
+  # Both architectures, because each compiles, tests and counts its own SIMD
+  # code (src/par2/gf16/).
+  test:
+    name: test and coverage (${{ matrix.arch }})
+    needs: [lint]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The tests open their archives with 7zz and repair them with par2.
+      # Under coverage a test that finds neither fails instead of skipping.
+      - name: Install 7-Zip and par2
+        run: sudo apt-get update && sudo apt-get install -y 7zip par2
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Test the coverage gate
+        run: make test-scripts
+
+      - name: Test and coverage
+        run: make coverage-run
+
+      # Separate steps, because make stops at the first prerequisite that
+      # fails: a failing test would take the report with it.
+      - name: Coverage report
+        if: always()
+        run: make coverage-report
+
+      - name: Coverage floor (100% of lines and branches)
+        if: always()
+        run: make coverage-gate
+
+      # The floor above is what fails the build. Coveralls keeps the history
+      # and the badge, and gets the report of a failed run too.
+      - name: Coverage as lcov
+        if: always()
+        run: make coverage-lcov
+
+      - name: Upload coverage to Coveralls
+        if: always()
+        uses: coverallsapp/github-action@v2
+        with:
+          file: lcov.info
+          format: lcov
+          flag-name: ${{ matrix.arch }}
+          parallel: true
+
+  coveralls:
+    name: coveralls
+    needs: [test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close the Coveralls build
+        uses: coverallsapp/github-action@v2
+        with:
+          parallel-finished: true
+
+  # The other systems a release is built for. No coverage here: the Linux
+  # jobs count it.
+  test-os:
+    name: test (${{ matrix.os }})
+    needs: [lint]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macOS
+            runner: macos-latest
+          - os: Windows x86-64
+            runner: windows-latest
+          - os: Windows arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      # aws-lc's assembly for x86-64 Windows, where NASM is not installed.
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install 7-Zip and par2
+        if: runner.os == 'macOS'
+        run: brew install sevenzip par2
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Every test binary runs, so one run shows all that fails on a system.
+      - name: Test
+        run: cargo test --locked --no-fail-fast -- --quiet
+
+      # The Intel Mac release is built on this runner too.
+      - name: Build for Intel Macs
+        if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin && cargo build --locked --target x86_64-apple-darwin
